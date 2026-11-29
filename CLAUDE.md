@@ -14,3 +14,12 @@
   our `type: core` modules (it belongs to the logos-standalone-app →
   logos-capability-module demo chain, only evaluated for `type: ui`
   modules); its drift can be ignored.
+- `rust-lib/networks.json` lists a config account under ONE network
+  (`networks::network_of_config`, `network_conflict` in `rust-lib/src/lib.rs`,
+  the uniqueness test, `tools/add-network.sh`): a wallet bound to another
+  listed or named network is refused it. A planned logos-lez-rln deployment
+  has the same config accounts on every chain it is deployed to, so the
+  registries of `devnet-0.4` are listed under `testnet` only, although the
+  devnet holds them too. The devnet is reached with `LEZ_RLN_SEQUENCER` alone
+  (the Operator binding, which is not checked); with `LEZ_RLN_NETWORK=devnet`
+  beside it those two config accounts are refused.

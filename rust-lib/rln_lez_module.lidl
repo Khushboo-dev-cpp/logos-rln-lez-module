@@ -61,8 +61,11 @@
 ; built-in network table is empty until a hosted chain runs v0.4.0.
 ; v6.2.1: built on LEZ v0.4.0-rc5 (core_ffi of that tag); the surface and the
 ; wallet it writes are unchanged.
+; v6.2.2: the built-in table names the testnet: sequencer
+; https://testnet.lez.logos.co/ and the relay and mix registries of
+; logos-lez-rln's planned deployment devnet-0.4; data only.
 module rln_lez_module {
-  version "6.2.1"
+  version "6.2.2"
   description "RLN registry provider (LEZ chain reads + registration/funding txs)"
   category "blockchain"
 
