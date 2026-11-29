@@ -37,8 +37,11 @@ mod ffi {
 
     pub type WalletHandle = c_void;
 
+    // FfiOperationError values, here and in `describe`; src/core_ffi_layout.cpp checks each
+    // against the header, so change both together.
     pub const SUCCESS: i32 = 0;
     pub const WALLET_NOT_INITIALIZED: i32 = 5;
+    pub const STORAGE_ERROR: i32 = 7;
     pub const NETWORK_ERROR: i32 = 8;
     pub const ACCOUNT_NOT_FOUND: i32 = 10;
     pub const KEY_NOT_FOUND: i32 = 11;
@@ -58,7 +61,7 @@ mod ffi {
             4 => "sequencer initialization error",
             WALLET_NOT_INITIALIZED => "wallet not initialized",
             6 => "config error",
-            7 => "storage error",
+            STORAGE_ERROR => "storage error",
             NETWORK_ERROR => "network error",
             9 => "query error",
             ACCOUNT_NOT_FOUND => "account not found",
@@ -69,9 +72,13 @@ mod ffi {
             15 => "password required",
             16 => "sync error",
             17 => "serialization error",
+            18 => "invalid type conversion",
+            19 => "invalid key value",
+            20 => "invalid bytecode",
             PAYER_CANNOT_FUND => "payer cannot fund",
             22 => "not supported",
             23 => "response too big",
+            24 => "message not found",
             WRONG_PASSWORD => "wrong password",
             WOULD_REVERT => "would revert",
             99 => "internal error",
@@ -116,16 +123,27 @@ mod ffi {
         }
     }
 
+    // FfiAccountIdentityKind and FfiKeyType values, checked against the header by
+    // src/core_ffi_layout.cpp.
     pub const KIND_PUBLIC: i32 = 0;
     pub const KIND_PUBLIC_NO_SIGN: i32 = 1;
     pub const KIND_PUBLIC_PDA: i32 = 9;
+
+    pub const KEY_TYPE_SCHNORR: i32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SigningKeyState {
+        pub key_type: i32,
+        pub key_commitment: Bytes32,
+    }
 
     #[repr(C)]
     pub struct AccountIdentity {
         pub kind: i32,
         pub account_id: Bytes32,
         pub key_path: *mut c_char,
-        pub public_key: Bytes32,
+        pub initial_key: SigningKeyState,
         pub authority: Bytes32,
         pub seed: Bytes32,
         pub authorization_secret_key: Bytes32,
@@ -141,7 +159,7 @@ mod ffi {
                 kind,
                 account_id: Bytes32 { data: account_id },
                 key_path: std::ptr::null_mut(),
-                public_key: Bytes32::default(),
+                initial_key: SigningKeyState::default(),
                 authority: Bytes32::default(),
                 seed: Bytes32::default(),
                 authorization_secret_key: Bytes32::default(),
@@ -217,6 +235,7 @@ mod ffi {
     pub struct PrivateFee {
         pub payer: Bytes32,
         pub reserve: U128,
+        pub tip: u64,
         pub has_refund_to: bool,
         pub refund_to: Bytes32,
     }
@@ -273,12 +292,6 @@ mod ffi {
         pub mnemonic: *mut c_char,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    pub struct PublicAccountKey {
-        pub public_key: Bytes32,
-    }
-
     extern "C" {
         pub fn wallet_ffi_open(
             config_path: *const c_char,
@@ -299,7 +312,7 @@ mod ffi {
 
         pub fn wallet_ffi_import_public_account(
             handle: *mut WalletHandle,
-            private_key_hex: *const c_char,
+            secret_hex: *const c_char,
         ) -> i32;
 
         pub fn wallet_ffi_create_account_public(
@@ -322,10 +335,10 @@ mod ffi {
             out_balance: *mut [u8; 16],
         ) -> i32;
 
-        pub fn wallet_ffi_get_public_account_key(
+        pub fn wallet_ffi_get_public_account_initial_key(
             handle: *mut WalletHandle,
             account_id: *const Bytes32,
-            out_public_key: *mut PublicAccountKey,
+            out_initial_key: *mut SigningKeyState,
         ) -> i32;
 
         pub fn wallet_ffi_send_generic_public_transaction(
@@ -350,6 +363,76 @@ mod ffi {
 
         pub fn primitives_ffi_free_cstring(block: *mut c_char);
     }
+
+    // The layouts a C compiler gives core_ffi.h's structs on a 64-bit target, checked against
+    // the copies above: an edit to a copy that leaves the C layout fails the build here. The
+    // header itself is not visible to this crate's build; src/core_ffi_layout.cpp checks it
+    // against the same numbers in the plugin build. Change both together. A field that padding
+    // follows also states its width (`@ offset: width`): the next offset does not pin it.
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        use std::mem::offset_of;
+        const fn width<T, F>(_: fn(&T) -> &F) -> usize {
+            size_of::<F>()
+        }
+        macro_rules! layout {
+            ($t:ty, $size:literal, $align:literal
+             $(, $field:ident @ $offset:literal $(: $width:literal)?)*) => {
+                assert!(size_of::<$t>() == $size, concat!("size of ", stringify!($t)));
+                assert!(align_of::<$t>() == $align, concat!("align of ", stringify!($t)));
+                $(
+                    assert!(
+                        offset_of!($t, $field) == $offset,
+                        concat!("offset of ", stringify!($t), ".", stringify!($field))
+                    );
+                    $(assert!(
+                        width(|v: &$t| &v.$field) == $width,
+                        concat!("width of ", stringify!($t), ".", stringify!($field))
+                    );)?
+                )*
+            };
+        }
+        layout!(Bytes32, 32, 1, data @ 0);
+        layout!(U128, 16, 1, data @ 0);
+        layout!(ActorState, 48, 8, program @ 0, data @ 32, data_len @ 40);
+        layout!(Account, 32, 8, actor_states @ 0, actor_states_len @ 8, nonce @ 16);
+        layout!(SigningKeyState, 36, 4, key_type @ 0, key_commitment @ 4);
+        layout!(
+            AccountIdentity, 264, 8,
+            kind @ 0, account_id @ 4: 32, key_path @ 40, initial_key @ 48, authority @ 84,
+            seed @ 116, authorization_secret_key @ 148, nullifier_secret_key @ 180,
+            nullifier_public_key @ 212: 32, viewing_public_key @ 248, viewing_public_key_len @ 256
+        );
+        layout!(
+            AccountMention, 320, 8,
+            identity @ 0, program_account_id @ 264, authorizes @ 296: 1, address_openings @ 304,
+            address_openings_size @ 312
+        );
+        layout!(
+            FeeState, 72, 8,
+            height @ 0, base_fee_exec @ 8, base_fee_stor @ 16, next_base_fee_exec_floor @ 24,
+            next_base_fee_exec_ceiling @ 32, next_base_fee_stor_floor @ 40,
+            next_base_fee_stor_ceiling @ 48, max_gas_exec @ 56, max_gas_stor @ 64
+        );
+        layout!(
+            DryRunReport, 192, 8,
+            fee_state @ 0, cycles @ 72, fee_at_head @ 80, reserve_at_head @ 96, wire_bytes @ 112,
+            revert_reason @ 120, headroom_blocks @ 128, exec_ceiling @ 136, stor_ceiling @ 144,
+            headroom_reserve @ 152, claims @ 168, swept @ 176
+        );
+        layout!(FeeDeclaration, 64, 8, payer @ 0, gas_limit @ 32, tip @ 40, max_fee @ 48);
+        layout!(
+            PrivateFee, 96, 8,
+            payer @ 0, reserve @ 32, tip @ 48, has_refund_to @ 56, refund_to @ 57: 32
+        );
+        layout!(DeclaredFee, 168, 8, kind @ 0: 4, public_fee @ 8, private_fee @ 72);
+        layout!(
+            TransactionResult, 400, 8,
+            tx_hash @ 0, success @ 8: 1, secrets_data @ 16, secrets_size @ 24,
+            is_dry_run @ 32: 1, dry_run @ 40, fee @ 232
+        );
+        layout!(CreateWalletOutput, 16, 8, wallet @ 0, mnemonic @ 8);
+    };
 }
 
 #[expect(
@@ -462,17 +545,22 @@ pub(crate) fn plan_home(home: &Path, env: EnvView) -> Plan {
                     source: Source::Table,
                 },
             },
-            None => Plan::Failed(format!("{NETWORK_ENV}: {}", unknown_network(&env.network))),
+            None => Plan::Failed(format!(
+                "{NETWORK_ENV}: {}",
+                unknown_network(&env.network, &networks::known_references())
+            )),
         };
     }
     Plan::AwaitSelection
 }
 
-fn unknown_network(reference: &str) -> String {
-    format!(
-        "unknown network '{reference}' (known: {}); set {SEQUENCER_ENV} or {HOME_ENV}",
-        networks::known_references().join(", ")
-    )
+fn unknown_network(reference: &str, known: &[&str]) -> String {
+    let known = if known.is_empty() {
+        "none".to_owned()
+    } else {
+        known.join(", ")
+    };
+    format!("unknown network '{reference}' (known: {known}); set {SEQUENCER_ENV} or {HOME_ENV}")
 }
 
 fn read_marker(home: &Path) -> Result<Option<Binding>, String> {
@@ -689,7 +777,10 @@ fn select_network(sel: &mut Selector, reference: &str) -> (NetworkReply, Action)
 
     let Some(network) = networks::network(&reference) else {
         return (
-            NetworkReply::refused(unknown_network(&reference), ""),
+            NetworkReply::refused(
+                unknown_network(&reference, &networks::known_references()),
+                "",
+            ),
             Action::None,
         );
     };
@@ -889,13 +980,13 @@ fn bring_up(home: &Path) {
             return;
         }
     };
-    let payer_public_key = public_key_of(&handle, &payer_hex);
-    if payer_public_key.is_empty() {
-        fail(format!(
-            "the payer {payer_hex} has no signing key in this wallet"
-        ));
-        return;
-    }
+    let payer_public_key = match initial_key_of(&handle, &payer_hex) {
+        Ok(key) => key,
+        Err(e) => {
+            fail(e);
+            return;
+        }
+    };
 
     match sync(&handle) {
         Ok(head) => eprintln!("lez-rln wallet: synced to block {head}"),
@@ -998,19 +1089,8 @@ fn open_or_create(config: &Path, storage: &Path) -> Result<Handle, OpenError> {
                 &raw mut raw,
             )
         };
-        if rc == ffi::WRONG_PASSWORD {
-            return Err(OpenError::Fatal(format!(
-                "{PASSWORD_ENV} does not open {} — set it to the password the storage was \
-                 written with (empty for a plaintext storage)",
-                storage.display()
-            )));
-        }
         if rc != ffi::SUCCESS || raw.is_null() {
-            return Err(OpenError::Retry(format!(
-                "open {}: {}",
-                storage.display(),
-                ffi::describe(rc)
-            )));
+            return Err(open_error(rc, storage));
         }
         return Ok(Handle(raw));
     }
@@ -1039,26 +1119,64 @@ fn open_or_create(config: &Path, storage: &Path) -> Result<Handle, OpenError> {
     Ok(handle)
 }
 
-#[expect(unsafe_code, reason = "core_ffi wallet_ffi_get_public_account_key")]
-fn public_key_of(handle: &Handle, payer_hex: &str) -> String {
-    let Some(bytes) = crate::hex::hex_to_bytes32(payer_hex) else {
-        return String::new();
-    };
-    let id = ffi::Bytes32 { data: bytes };
-    let mut out = ffi::PublicAccountKey::default();
-    // SAFETY: a live handle, an id we own alive across the call, and an out
-    // struct we own.
-    let rc =
-        unsafe { ffi::wallet_ffi_get_public_account_key(handle.0, &raw const id, &raw mut out) };
-    if rc != ffi::SUCCESS {
-        eprintln!(
-            "lez-rln wallet: no signing key for the payer {payer_hex} ({}) — it cannot sign a \
-             registration; import its key with {PAYER_KEY_ENV} or adopt the home that holds it",
+// Opening reads local files only, and core_ffi answers a storage error for any storage it
+// cannot load, which waiting does not change: a storage another LEZ release wrote is one.
+fn open_error(rc: i32, storage: &Path) -> OpenError {
+    match rc {
+        ffi::WRONG_PASSWORD => OpenError::Fatal(format!(
+            "{PASSWORD_ENV} does not open {} — set it to the password the storage was \
+             written with (empty for a plaintext storage)",
+            storage.display()
+        )),
+        ffi::STORAGE_ERROR => OpenError::Fatal(format!(
+            "this LEZ wallet cannot load {} ({}; core_ffi's \"Failed to open wallet\" line says \
+             why) — a wallet home written by another LEZ release does not load in this one; \
+             set {HOME_ENV} to a home made for this release, or move this one aside, then \
+             restart the module: a failed bring-up is not retried",
+            storage.display(),
             ffi::describe(rc)
-        );
-        return String::new();
+        )),
+        _ => OpenError::Retry(format!("open {}: {}", storage.display(), ffi::describe(rc))),
     }
-    bytes_to_hex(&out.public_key.data)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "core_ffi wallet_ffi_get_public_account_initial_key"
+)]
+fn initial_key_of(handle: &Handle, payer_hex: &str) -> Result<String, String> {
+    let bytes = crate::hex::hex_to_bytes32(payer_hex)
+        .ok_or_else(|| format!("the payer {payer_hex} is not 32-byte hex"))?;
+    let id = ffi::Bytes32 { data: bytes };
+    let mut out = ffi::SigningKeyState::default();
+    // SAFETY: a live handle, an id we own alive across the call, and an out struct we own. The
+    // library writes a whole `FfiSigningKeyState` into `out`, which is sound because
+    // `SigningKeyState` has that C struct's layout: the `layout!` block in `ffi` checks the copy
+    // and src/core_ffi_layout.cpp checks the header, against the same numbers.
+    let rc = unsafe {
+        ffi::wallet_ffi_get_public_account_initial_key(handle.0, &raw const id, &raw mut out)
+    };
+    if rc != ffi::SUCCESS {
+        return Err(format!(
+            "the payer {payer_hex} has no signing key in this wallet ({}) — it cannot sign a \
+             registration; import its secret with {PAYER_KEY_ENV} or adopt the home that holds it",
+            ffi::describe(rc)
+        ));
+    }
+    key_state_text(&out).ok_or_else(|| {
+        format!(
+            "the payer {payer_hex}'s initial key has the unknown key type {}",
+            out.key_type
+        )
+    })
+}
+
+// LEZ writes a key state (genesis `identified.key`, `wallet account show`) as the hex of its
+// borsh encoding: the key type's byte, then the commitment. Schnorr is 0 in the C enum and in
+// that encoding alike.
+fn key_state_text(key: &ffi::SigningKeyState) -> Option<String> {
+    (key.key_type == ffi::KEY_TYPE_SCHNORR)
+        .then(|| format!("00{}", bytes_to_hex(&key.key_commitment.data)))
 }
 
 #[expect(unsafe_code, reason = "core_ffi wallet_ffi_import_public_account")]
@@ -1083,7 +1201,7 @@ fn import_payer_key(handle: &Handle) -> Result<(), String> {
         ));
     }
     save(handle)?;
-    eprintln!("lez-rln wallet: imported the fee payer's key");
+    eprintln!("lez-rln wallet: imported the fee payer's secret");
     Ok(())
 }
 
@@ -1537,10 +1655,10 @@ mod wallet_ffi_test_transport {
     }
 
     #[no_mangle]
-    pub extern "C" fn wallet_ffi_get_public_account_key(
+    pub extern "C" fn wallet_ffi_get_public_account_initial_key(
         _h: *mut ffi::WalletHandle,
         _a: *const ffi::Bytes32,
-        _o: *mut ffi::PublicAccountKey,
+        _o: *mut ffi::SigningKeyState,
     ) -> i32 {
         ffi::NO_WALLET
     }
@@ -1761,6 +1879,44 @@ mod tests {
         assert_eq!(send_error(99), "wallet: code 99 (internal error)");
     }
 
+    #[test]
+    fn an_initial_key_reads_as_lez_writes_it() {
+        let genesis_key = "00346980052d24464b9669f2bd0cdec4d441c3ff3b358ffcc9477a5247a096f84c";
+        let key = ffi::SigningKeyState {
+            key_type: ffi::KEY_TYPE_SCHNORR,
+            key_commitment: ffi::Bytes32 {
+                data: crate::hex::hex_to_bytes32(&genesis_key[2..]).unwrap(),
+            },
+        };
+        assert_eq!(key_state_text(&key).as_deref(), Some(genesis_key));
+        let unknown = ffi::SigningKeyState { key_type: 1, ..key };
+        assert_eq!(key_state_text(&unknown), None);
+    }
+
+    #[test]
+    fn a_storage_the_wallet_cannot_load_fails_instead_of_waiting() {
+        let storage = Path::new("/home/storage.json");
+        let OpenError::Fatal(why) = open_error(ffi::STORAGE_ERROR, storage) else {
+            panic!("a storage error is retried");
+        };
+        assert!(
+            why.contains("/home/storage.json") && why.contains("another LEZ release"),
+            "{why}"
+        );
+        assert!(
+            why.contains(HOME_ENV) && why.contains("restart the module"),
+            "{why}"
+        );
+        assert!(matches!(
+            open_error(ffi::WRONG_PASSWORD, storage),
+            OpenError::Fatal(_)
+        ));
+        assert!(matches!(
+            open_error(ffi::WALLET_NOT_INITIALIZED, storage),
+            OpenError::Retry(_)
+        ));
+    }
+
     static PAYER_ENV: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -1970,6 +2126,17 @@ mod tests {
         assert!(again.accepted);
         assert_eq!(action, Action::None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_shipped_table_refuses_a_network_and_knows_none() {
+        let shipped = networks::shipped();
+        assert!(networks::find(&shipped, "devnet").is_none());
+        let known: Vec<&str> = shipped.iter().map(|n| n.reference.as_str()).collect();
+        assert_eq!(
+            unknown_network("devnet", &known),
+            "unknown network 'devnet' (known: none); set LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"
+        );
     }
 
     #[test]
