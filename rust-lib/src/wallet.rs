@@ -2129,12 +2129,19 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_table_refuses_a_network_and_knows_none() {
+    fn the_shipped_table_knows_the_testnet_and_refuses_the_devnet() {
         let shipped = networks::shipped();
+        let testnet = networks::find(&shipped, "testnet").expect("testnet");
+        assert_eq!(testnet.sequencer, "https://testnet.lez.logos.co/");
+        assert_eq!(testnet.registries.len(), 2);
         assert!(networks::find(&shipped, "devnet").is_none());
         let known: Vec<&str> = shipped.iter().map(|n| n.reference.as_str()).collect();
         assert_eq!(
             unknown_network("devnet", &known),
+            "unknown network 'devnet' (known: testnet); set LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"
+        );
+        assert_eq!(
+            unknown_network("devnet", &[]),
             "unknown network 'devnet' (known: none); set LEZ_RLN_SEQUENCER or LEE_WALLET_HOME_DIR"
         );
     }
