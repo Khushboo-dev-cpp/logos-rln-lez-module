@@ -10,9 +10,9 @@
 
   inputs = {
     logos-module-builder.url = "github:logos-co/logos-module-builder";
-    # The tag v0.4.0-rc5, by commit. The flake of the tag v0.4.0 cannot evaluate `core`.
+    # The tag v0.4.1, by commit.
     logos-execution-zone.url =
-      "github:logos-blockchain/logos-execution-zone/cee9f7a7db7d5abb742e3cf1c2efb806b3690407";
+      "github:logos-blockchain/logos-execution-zone/347821138182b9daf09b5a8472ef003d959f51b2";
   };
 
   outputs = inputs@{ self, logos-module-builder, ... }:
